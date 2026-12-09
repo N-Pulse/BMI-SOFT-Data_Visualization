@@ -69,12 +69,30 @@ def test_software_filters_reports_what_was_applied():
         app.bandpass_enabled, app.smoothing_enabled, app.downsample_factor = original
 
 
-def test_emg_recording_is_not_notched():
-    """The power-line notch is EEG-only; notching EMG removes muscle content."""
-    described = app.describe_software_filters("emg")
-    if isinstance(described, dict):
-        assert "Notch filter" not in described, described
-    assert "Notch filter" in app.describe_software_filters("eeg")
+def test_notch_50hz_eeg_and_emg():
+    """The 50 Hz notch is on by default for EEG and EMG (60 Hz on EEG only) and can be turned off."""
+    import numpy as np
+    app.notch_enabled = True
+    assert app.describe_software_filters("emg")["Notch filter"]["frequencies (Hz)"] == [50]
+    assert app.describe_software_filters("eeg")["Notch filter"]["frequencies (Hz)"] == [50, 60]
+
+    fs = 500
+    t = np.arange(4 * fs) / fs
+    x = np.vstack([np.sin(2 * np.pi * 10 * t) + 2 * np.sin(2 * np.pi * 50 * t)] * 2)
+    app.notch_states.clear()
+    out = np.hstack([app.apply_filters(x[:, i:i + 50].copy(), fs, signal_type="emg")
+                     for i in range(0, x.shape[1], 50)])[:, fs:]
+    tt = t[fs:]
+    amp = lambda f: 2 * abs(np.mean(out[0] * np.exp(-2j * np.pi * f * tt)))
+    assert amp(50) < 0.05, amp(50)
+    assert abs(amp(10) - 1) < 0.05, amp(10)
+
+    app.notch_enabled = False
+    try:
+        described = app.describe_software_filters("emg")
+        assert not isinstance(described, dict) or "Notch filter" not in described
+    finally:
+        app.notch_enabled = True
 
 
 def test_dataset_description_is_written():
