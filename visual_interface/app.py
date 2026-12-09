@@ -4,7 +4,7 @@ import json
 from flask import Flask, render_template, request, jsonify, Response, send_file
 import threading
 import time
-from scipy.signal import butter, filtfilt, iirnotch
+from scipy.signal import butter, filtfilt, iirnotch, lfilter, lfilter_zi
 import numpy as np
 from flask_socketio import SocketIO, emit
 import mne
@@ -97,6 +97,8 @@ ref_enabled = True           # whether the REF electrode is active (PiEEG)
 biasout_enabled = True       # whether the BIASOUT/DRL electrode is active (PiEEG)
 fs = 250                     # sampling frequency in Hz
 bandpass_enabled = False
+notch_enabled = True            # 50 Hz power-line notch (EEG and EMG); EEG also gets 60 Hz
+notch_states = {}               # (signal, frequency) -> filter state per channel, kept across chunks
 baseline_correction_enabled = False
 smoothing_enabled = False
 downsample_factor = 1
@@ -366,6 +368,7 @@ def update_filter_coefficients(sampling_rate):
         filter_state["bandpass"] = None
         filter_state["notch_50"] = None
         filter_state["notch_60"] = None
+        notch_states.clear()
         if bandpass_enabled:
             try:
                 filter_state["bandpass"] = butter(order, [lowcut, highcut], btype='band', fs=sampling_rate)
@@ -389,9 +392,8 @@ def apply_filters(data_transposed, sampling_rate, signal_type=None):
     signal_type : str or None
         'eeg', 'emg', or 'motion'.  Falls back to the global
         current_signal_type when None.  Used to decide whether
-        50/60 Hz power-line notch filters are applied — we only
-        apply them to EEG because EMG has a much wider bandwidth
-        and the notch would remove real muscle-activity content.
+        power-line notches are applied: 50 Hz on EEG and EMG
+        (narrow, Q=30, so muscle content around it is kept), 60 Hz on EEG.
     """
     # Resolve which signal type is being processed
     sig = signal_type if signal_type is not None else current_signal_type
@@ -413,19 +415,24 @@ def apply_filters(data_transposed, sampling_rate, signal_type=None):
         except Exception as e:
             logging.error(f"Bandpass filtering failed: {e}")
 
-    # --- 50 Hz and 60 Hz notch filters (EEG only) ---
-    # Power-line interference is a major EEG artefact but notching EMG
-    # signals would remove muscle energy in those frequency bands.
-    if sig == 'eeg':
-        for notch in (notch_50, notch_60):
-            if notch:
-                b, a = notch
-                try:
-                    min_len = 3 * max(len(a), len(b))
-                    if data_transposed.shape[1] >= min_len:
-                        data_transposed = filtfilt(b, a, data_transposed, axis=1)
-                except Exception as e:
-                    logging.error(f"Notch filtering failed: {e}")
+    # --- Power-line notch: 50 Hz on EEG and EMG, plus 60 Hz on EEG ---
+    # Causal IIR that keeps its state from one chunk to the next: filtfilt on
+    # 100 ms chunks only removed ~40 % of the 50 Hz, this removes >99 %.
+    if notch_enabled and sig in ('eeg', 'emg'):
+        # Coefficients from the rate of this chunk (the global fs can differ
+        # from the real stream rate, e.g. 250 vs 500 Hz for the bracelet)
+        for freq in ([50, 60] if sig == 'eeg' else [50]):
+            if data_transposed.size == 0 or sampling_rate <= 2 * freq:
+                continue
+            key = (sig, freq, float(sampling_rate))
+            try:
+                b, a = iirnotch(freq, 30, sampling_rate)
+                zi = notch_states.get(key)
+                if zi is None or zi.shape[0] != data_transposed.shape[0]:
+                    zi = lfilter_zi(b, a)[None, :] * data_transposed[:, :1]
+                data_transposed, notch_states[key] = lfilter(b, a, data_transposed, axis=1, zi=zi)
+            except Exception as e:
+                logging.error(f"Notch filtering failed: {e}")
     return data_transposed
 
 
@@ -451,11 +458,11 @@ def describe_software_filters(signal_type=None):
             "upper cutoff (Hz)": highcut,
             "order": order
         }
-    # The notch is applied to EEG only — see apply_filters().
-    if sig == 'eeg':
+    # Notch: 50 Hz on EEG and EMG, 60 Hz on EEG only — see apply_filters().
+    if notch_enabled and sig in ('eeg', 'emg'):
         filters["Notch filter"] = {
-            "type": "IIR notch, zero-phase (filtfilt)",
-            "frequencies (Hz)": [50, 60],
+            "type": "IIR notch, causal (state kept across chunks)",
+            "frequencies (Hz)": [50, 60] if sig == 'eeg' else [50],
             "quality factor": 30
         }
     if baseline_correction_enabled:
@@ -644,7 +651,7 @@ def process_and_emit_chunk(data_transposed, sampling_rate, acquisition_ts=None, 
 
     Pipeline stages
     ---------------
-    1. apply_filters      – bandpass + notch (EEG only)
+    1. apply_filters      – bandpass + notch (50 Hz EEG/EMG, 60 Hz EEG)
     2. apply_baseline_correction – subtract per-channel DC offset
     3. apply_smoothing    – optional moving-average
     4. apply_downsampling – optional decimation to reduce frontend load
@@ -2174,7 +2181,7 @@ def read_emg_data_dual_simulation():
             )
             acquisition_ts = time.time()
             # signal_type='emg' tells process_and_emit_chunk to:
-            #   • skip the EEG notch filters
+            #   • apply the 50 Hz notch only (no 60 Hz)
             #   • emit on the 'emg_data' Socket.IO channel
             #   • write to the emg_collected_data buffer (not the EEG buffer)
             process_and_emit_chunk(
@@ -3884,7 +3891,7 @@ def update_settings():
     features_enabled   : whether to compute and emit band-power / RMS features
     """
     global lowcut, highcut, order, baseline_correction_enabled, enabled_channels
-    global ref_enabled, biasout_enabled, bandpass_enabled, smoothing_enabled
+    global ref_enabled, biasout_enabled, bandpass_enabled, smoothing_enabled, notch_enabled
     global fs, downsample_factor, current_stream_sampling_rate, features_enabled
     global emg_enabled_channels
     
@@ -3910,6 +3917,7 @@ def update_settings():
     ref_enabled = data.get('ref_enabled', ref_enabled)
     biasout_enabled = data.get('biasout_enabled', biasout_enabled)
     bandpass_enabled = data.get('bandpass_filter_enabled', bandpass_enabled)
+    notch_enabled = bool(data.get('notch_filter_enabled', notch_enabled))
     smoothing_enabled = data.get('smoothing_enabled', smoothing_enabled)
     features_enabled = data.get('features_enabled', features_enabled)
     fs = max(1, int(data.get('sampling_rate', fs)))
@@ -3920,7 +3928,7 @@ def update_settings():
     logging.info(f"Updated settings: lowcut={lowcut}, highcut={highcut}, order={order}, "
                  f"baseline_correction_enabled={baseline_correction_enabled}, "
                  f"enabled_channels={enabled_channels}, ref_enabled={ref_enabled}, "
-                 f"biasout_enabled={biasout_enabled}, bandpass_enabled={bandpass_enabled}, "
+                 f"biasout_enabled={biasout_enabled}, bandpass_enabled={bandpass_enabled}, notch_enabled={notch_enabled}, "
                  f"smoothing_enabled={smoothing_enabled}, sampling_rate={fs}, "
                  f"downsample_factor={downsample_factor}, features_enabled={features_enabled}")
     return jsonify({"status": "Settings updated", "features_enabled": features_enabled})

@@ -1128,6 +1128,7 @@ function updateSettings() {
     biasout_enabled: document.getElementById('biasout_enabled').checked,
     baseline_correction_enabled: document.getElementById('baseline_correction_enabled').checked,
     bandpass_filter_enabled: document.getElementById('bandpass_filter_enabled').checked,
+    notch_filter_enabled: document.getElementById('notch_filter_enabled')?.checked ?? true,
     smoothing_enabled: document.getElementById('smoothing_enabled').checked,
     sampling_rate: parseInt(document.getElementById('sampling_rate').value, 10) || 250,
     downsample_factor: parseInt(document.getElementById('downsample_factor').value, 10) || 1,
